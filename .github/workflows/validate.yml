@@ -39,14 +39,15 @@ jobs:
       - name: Preview package archive
         run: npm pack --dry-run --json
 
+  # Read-only gate: keeps the changesets CLI (and its npm ci) away from the
+  # write token used by the dependabot-changeset job below.
   release-notes:
     if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'changeset-release/')
     runs-on: ubuntu-latest
     permissions:
-      # contents: write pushes the automatic changeset created below. This job
-      # deliberately runs no project code (no npm ci, no dependency binaries),
-      # so PR-controlled install scripts never execute with the write token.
-      contents: write
+      contents: read
+    outputs:
+      needs_changeset: ${{ steps.check.outputs.needs_changeset }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,13 +55,15 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24.22.0"
+      - name: Install npm 12
+        run: npm install --global npm@12.2.0
+      - name: Install dependencies
+        run: npm ci
       - name: Check release notes
+        id: check
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           git fetch --no-tags origin "${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           # Dependabot subjects only; --no-merges skips GitHub's pull/N/merge test commits.
@@ -71,22 +74,48 @@ jobs:
             exit 0
           fi
 
-          # Release notes exist once the PR adds or modifies any .changeset/*.md
-          # file. Checked with git instead of `changeset status` so this job
-          # never runs dependency code under the contents:write token.
-          if git diff --name-only --no-renames --diff-filter=AM \
-            "origin/${BASE_REF}...HEAD" -- '.changeset/*.md' | grep -q .; then
+          # changeset status --since fails when a versionable package changed
+          # (src/, package.json, ...) without a matching changeset. CI-only PRs
+          # that touch nothing under a package pass, as before.
+          if npm exec -- changeset status --since="origin/${BASE_REF}"; then
             exit 0
           fi
 
-          # Production bumps (chore(deps):) release as a patch, so add the changeset
-          # Dependabot cannot write. Contents-API commits are GitHub-signed and
-          # fast-forward only, so branch protection still holds.
-          if [[ "${HEAD_REF}" != dependabot/npm_and_yarn/* ]] || [[ -z "${subjects}" ]] || grep -qv '^chore(deps):' <<<"${subjects}"; then
-            echo "::error::Missing changeset. Run 'npm exec -- changeset' to add one."
-            exit 1
+          # Production bumps (chore(deps):) release as a patch, so the
+          # dependabot-changeset job adds the changeset Dependabot cannot write.
+          # It commits to the PR branch, so this job stays read-only.
+          if [[ "${HEAD_REF}" == dependabot/npm_and_yarn/* ]] && [[ -n "${subjects}" ]] && ! grep -qv '^chore(deps):' <<<"${subjects}"; then
+            echo "needs_changeset=true" >>"${GITHUB_OUTPUT}"
+            exit 0
           fi
 
+          echo "::error::Missing changeset. Run 'npm exec -- changeset' to add one."
+          exit 1
+
+  # Writes the automatic changeset to the Dependabot PR branch. Runs no project
+  # code (no npm ci, no dependency binaries), so PR-controlled install scripts
+  # never execute with the write token.
+  dependabot-changeset:
+    if: github.event_name == 'pull_request' && needs.release-notes.outputs.needs_changeset == 'true'
+    needs: release-notes
+    runs-on: ubuntu-latest
+    permissions:
+      # contents: write pushes the automatic changeset created below.
+      # Contents-API commits are GitHub-signed and fast-forward only, so
+      # branch protection still holds.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.22.0"
+      - name: Add Dependabot changeset
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
           changeset_path=".changeset/dependabot-${PR_NUMBER}.md"
           printf -- '---\n"%s": patch\n---\n\n%s (#%s)\n' \
             "$(node -p "require('./package.json').name")" "${PR_TITLE}" "${PR_NUMBER}" > "${changeset_path}"
