@@ -1,5 +1,12 @@
 # @toruslabs/customauth
 
+## 23.0.1
+
+### Patch Changes
+
+- 383ac99: chore(deps): bump minimatch and @toruslabs/oxlint-config-typescript (#507)
+- a32517c: Bump vite-plus from 1.6.0 to 1.8.0 and align the Vite alias (`vp migrate` + `vp install`), so `vp` commands resolve again.
+
 ## 23.0.0
 
 ### Major Changes
